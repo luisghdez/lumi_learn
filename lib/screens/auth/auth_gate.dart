@@ -39,6 +39,21 @@ class AuthGate extends StatelessWidget {
       } else if (user == null) {
         phaseKey = 'auth';
         phaseChild = SignupScreen();
+      } else if (!authController.isProfileReady.value) {
+        phaseKey = 'profile_retry';
+        phaseChild = Scaffold(
+          body: Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Text('Could not load your profile.'),
+              TextButton(
+                  onPressed: authController.fetchUserData,
+                  child: const Text('Retry')),
+              TextButton(
+                  onPressed: authController.signOut,
+                  child: const Text('Sign out')),
+            ]),
+          ),
+        );
       } else {
         if (!Get.isRegistered<CourseController>()) {
           Get.put<CourseController>(CourseController(), permanent: true);
@@ -96,7 +111,8 @@ class AuthGate extends StatelessWidget {
             PendingPushNavigation.flushAfterMainReady();
           });
 
-          precacheImage(const AssetImage('assets/images/milky_way.png'), context);
+          precacheImage(
+              const AssetImage('assets/images/milky_way.png'), context);
 
           if (DevFlags.forceOnboardingPreview || !hasCompletedOnboarding) {
             phaseKey = 'onboarding';
