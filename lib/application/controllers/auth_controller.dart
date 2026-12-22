@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +8,7 @@ import 'package:get/get.dart';
 import 'package:lumi_learn_app/application/controllers/course_controller.dart';
 import 'package:lumi_learn_app/application/controllers/friends_controller.dart';
 import 'package:lumi_learn_app/application/services/deeplink.dart';
+import 'package:lumi_learn_app/notifications/firebase_messaging.dart';
 import 'package:lumi_learn_app/screens/auth/auth_gate.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:lumi_learn_app/application/services/api_service.dart';
@@ -52,14 +54,18 @@ class AuthController extends GetxController {
     _auth.authStateChanges().listen((User? user) async {
       isAuthInitialized.value = false;
       firebaseUser.value = user;
+      FirebaseMessagingService.instance().authStateChanged(user?.uid);
 
       try {
         if (user != null) {
-          // Link RevenueCat to Firebase user UID
-          await Purchases.logIn(user.uid);
-          await updateProStatus();
-
-          await fetchUserData();
+          // Billing initialization must not block profile/notification setup.
+          try {
+            await Purchases.logIn(user.uid);
+            if (_auth.currentUser?.uid == user.uid) await updateProStatus();
+          } catch (_) {
+            debugPrint('RevenueCat login failed');
+          }
+          if (_auth.currentUser?.uid == user.uid) await fetchUserData();
         } else {
           // Clear out userDoc when logged out
           userDoc.value = {};
@@ -105,16 +111,24 @@ class AuthController extends GetxController {
 
   Future<void> fetchUserData() async {
     try {
-      final token = await getIdToken();
-      if (token == null) {
+      final user = _auth.currentUser;
+      if (user == null) return;
+      final userId = user.uid;
+      final token = await user.getIdToken();
+      if (token == null || _auth.currentUser?.uid != userId) return;
+      final response = await ApiService.getUserData(
+        token: token,
+        userId: userId,
+      );
+      if (response.statusCode != 200 || _auth.currentUser?.uid != userId)
         return;
-      }
-
-      final userId = firebaseUser.value!.uid;
-      final response =
-          await ApiService.getUserData(token: token, userId: userId);
       final data = jsonDecode(response.body);
       final userData = data['user'] as Map<String, dynamic>? ?? {};
+      if (userData.isEmpty) return;
+      // Registration after a confirmed profile, not merely Firebase sign-in.
+      unawaited(
+        FirebaseMessagingService.instance().registerTokenForCurrentUser(userId),
+      );
       final hasOnboardingField = userData.containsKey('hasCompletedOnboarding');
       if (!hasOnboardingField) {
         userData['hasCompletedOnboarding'] = true;
@@ -184,8 +198,9 @@ class AuthController extends GetxController {
         idToken: googleAuth.idToken,
       );
       // Sign in with Firebase using the credential
-      UserCredential userCredential =
-          await _auth.signInWithCredential(credential);
+      UserCredential userCredential = await _auth.signInWithCredential(
+        credential,
+      );
 
       // If sign-in is successful, check Firestore doc
       if (userCredential.user != null) {
@@ -208,6 +223,7 @@ class AuthController extends GetxController {
           profilePicture: "default",
           timezone: timezone,
         );
+        if (_auth.currentUser?.uid == user.uid) await fetchUserData();
       }
 
       _navigateToAuthGate();
@@ -255,8 +271,9 @@ class AuthController extends GetxController {
       );
 
       // Sign in to Firebase with the Apple credential.
-      UserCredential userCredential =
-          await _auth.signInWithCredential(oauthCredential);
+      UserCredential userCredential = await _auth.signInWithCredential(
+        oauthCredential,
+      );
 
       if (userCredential.user != null) {
         final User user = userCredential.user!;
@@ -282,12 +299,12 @@ class AuthController extends GetxController {
         // Use the fullName if available, or fallback to Firebase displayName.
         await ApiService.ensureUserExists(
           token,
-          email: user
-              .email, // might be null on subsequent logins, so consider a fallback.
+          email: user.email, // might be null on subsequent logins, so consider a fallback.
           name: fullName ?? user.displayName ?? "User",
           profilePicture: "default",
           timezone: timezone,
         );
+        if (_auth.currentUser?.uid == user.uid) await fetchUserData();
       }
 
       _navigateToAuthGate();
@@ -300,6 +317,8 @@ class AuthController extends GetxController {
 
   // Logout Method
   Future<void> signOut() async {
+    // Must run while still authenticated.
+    await FirebaseMessagingService.instance().unregisterTokenForCurrentUser();
     await _auth.signOut();
     await Purchases.logOut();
 
@@ -405,10 +424,7 @@ class AuthController extends GetxController {
     hasCompletedOnboarding.value = true;
     userDoc.update('user', (value) {
       if (value is Map<String, dynamic>) {
-        return {
-          ...value,
-          'hasCompletedOnboarding': true,
-        };
+        return {...value, 'hasCompletedOnboarding': true};
       }
       return value;
     }, ifAbsent: () => {'hasCompletedOnboarding': true});
