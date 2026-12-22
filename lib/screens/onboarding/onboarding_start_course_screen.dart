@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:lumi_learn_app/screens/auth/auth_gate.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:lumi_learn_app/application/controllers/auth_controller.dart';
@@ -85,6 +86,28 @@ class _OnboardingStartCourseScreenState
     super.dispose();
   }
 
+  bool _startFailed = false;
+  Future<void> _finishWithoutLesson() async {
+    if (_isStarting) return;
+    setState(() => _startingCourseId = '__finish__');
+    final saved = await _authController.completeOnboarding(
+      courseIds: widget.selectedCourses
+          .map((c) => c.courseId)
+          .toSet()
+          .take(20)
+          .toList(),
+      displayName: widget.displayName,
+    );
+    if (!mounted) return;
+    if (!saved) {
+      setState(() => _startingCourseId = null);
+      Get.snackbar(
+          'Could not finish setup', 'Check your connection and retry.');
+      return;
+    }
+    Get.offAll(() => AuthGate());
+  }
+
   Future<void> _confirmAndStart(ApSubject course) async {
     if (_isStarting) return;
 
@@ -155,7 +178,10 @@ class _OnboardingStartCourseScreenState
       );
     } catch (_) {
       if (!mounted) return;
-      setState(() => _startingCourseId = null);
+      setState(() {
+        _startingCourseId = null;
+        _startFailed = true;
+      });
       Get.snackbar(
         'Couldn\'t start the lesson',
         'Please check your connection and try again.',
@@ -255,6 +281,10 @@ class _OnboardingStartCourseScreenState
                       },
                     ),
                   ),
+                  if (_startFailed || widget.selectedCourses.isEmpty)
+                    TextButton(
+                        onPressed: _isStarting ? null : _finishWithoutLesson,
+                        child: const Text('Start a lesson later')),
                 ],
               ),
             ),

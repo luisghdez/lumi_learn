@@ -10,6 +10,7 @@ import 'package:lumi_learn_app/screens/onboarding/onboarding_step2.dart';
 import 'package:lumi_learn_app/screens/onboarding/onboarding_video_transition.dart';
 import 'package:lumi_learn_app/screens/onboarding/onboarding_start_course_screen.dart';
 import 'package:lumi_learn_app/screens/ap_catalog/models/ap_subject.dart';
+import 'package:lumi_learn_app/screens/onboarding/ap_onboarding_selection.dart';
 import 'package:lumi_learn_app/widgets/onboarding_video_background.dart';
 
 /// Container that manages the video background and audio for all onboarding steps
@@ -98,7 +99,8 @@ class _OnboardingContainerState extends State<OnboardingContainer> {
 
   void _goToStep2(String username, int avatarIndex) {
     AnalyticsService.instance.log('onboarding_step_completed', {
-      'step_id': 'profile', 'avatar_index': avatarIndex,
+      'step_id': 'profile',
+      'avatar_index': avatarIndex,
     });
     AnalyticsService.instance.screen('onboarding_courses');
     setState(() {
@@ -113,9 +115,31 @@ class _OnboardingContainerState extends State<OnboardingContainer> {
     });
   }
 
-  void _goToVideoTransition(List<ApSubject> selectedCourses) {
+  bool _finishingWithoutCourses = false;
+
+  Future<void> _goToVideoTransition(List<ApSubject> selectedCourses) async {
+    final seen = <String>{};
+    selectedCourses = selectedCourses
+        .where((c) => seen.add(c.courseId))
+        .take(ApOnboardingSelection.maximum)
+        .toList();
+    if (selectedCourses.isEmpty) {
+      if (_finishingWithoutCourses) return;
+      _finishingWithoutCourses = true;
+      try {
+        final saved = await authController
+            .completeOnboarding(courseIds: const [], displayName: _username);
+        if (!saved && mounted)
+          Get.snackbar(
+              'Could not finish setup', 'Check your connection and retry.');
+      } finally {
+        _finishingWithoutCourses = false;
+      }
+      return;
+    }
     AnalyticsService.instance.log('onboarding_step_completed', {
-      'step_id': 'courses', 'course_count': selectedCourses.length,
+      'step_id': 'courses',
+      'course_count': selectedCourses.length,
     });
     _selectedApCourses = List<ApSubject>.unmodifiable(selectedCourses);
 

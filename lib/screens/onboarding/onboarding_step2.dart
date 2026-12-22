@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:lumi_learn_app/application/controllers/ap_catalog_controller.dart';
 import 'package:lumi_learn_app/screens/ap_catalog/models/ap_subject.dart';
+import 'package:lumi_learn_app/screens/onboarding/ap_onboarding_selection.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 
@@ -34,7 +35,16 @@ class _OnboardingStep2State extends State<OnboardingStep2> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
 
-  bool get _canContinue => _selectedCourseIds.length >= 3;
+  Iterable<String> get _availableIds =>
+      _catalogController.subjects.map((course) => course.courseId);
+  List<String> get _validSelections =>
+      ApOnboardingSelection.validIds(_selectedCourseIds, _availableIds);
+  int get _minimum =>
+      ApOnboardingSelection.minimum(_availableIds.toSet().length);
+  bool get _canContinue =>
+      !_catalogController.isLoading.value &&
+      _catalogController.error.value.isEmpty &&
+      ApOnboardingSelection.canContinue(_selectedCourseIds, _availableIds);
 
   @override
   void initState() {
@@ -78,23 +88,24 @@ class _OnboardingStep2State extends State<OnboardingStep2> {
     setState(() {
       if (_selectedCourseIds.contains(courseId)) {
         _selectedCourseIds.remove(courseId);
-      } else {
+      } else if (_validSelections.length < ApOnboardingSelection.maximum) {
         _selectedCourseIds.add(courseId);
       }
     });
   }
 
   String get _progressText {
-    final count = _selectedCourseIds.length;
-    if (count < 3) {
-      return "$count of 3 selected";
-    }
-    return "$count selected";
+    final count = _validSelections.length;
+    if (_minimum == 0) return 'No courses available yet';
+    if (count < _minimum) return "$count of $_minimum selected";
+    return "$count selected (max 20)";
   }
 
   void _handleFinishSetup() {
+    if (!_canContinue) return;
+    final selectedIds = _validSelections.toSet();
     final selectedCourses = _catalogController.subjects
-        .where((course) => _selectedCourseIds.contains(course.courseId))
+        .where((course) => selectedIds.remove(course.courseId))
         .toList();
     widget.onComplete(selectedCourses);
   }
@@ -275,9 +286,9 @@ class _OnboardingStep2State extends State<OnboardingStep2> {
                               ),
                               SizedBox(height: screenHeight * 0.02),
                               Text(
-                                widget.username.isEmpty
-                                    ? 'Select at least 3 so Lumi can personalize your learning.'
-                                    : 'Select at least 3 for ${widget.username.trim()} so Lumi can personalize the journey.',
+                                _minimum == 0
+                                    ? 'You can continue and choose courses later.'
+                                    : 'Select at least $_minimum courses (up to 20) to personalize your learning.',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   color: Colors.white.withValues(alpha: 0.75),
@@ -390,7 +401,7 @@ class _OnboardingStep2State extends State<OnboardingStep2> {
                         padding: const EdgeInsets.symmetric(vertical: 18),
                       ),
                       child: Text(
-                        "Continue",
+                        _minimum == 0 ? "Continue without courses" : "Continue",
                         style: TextStyle(
                           color: Colors.black,
                           fontSize: isTablet ? 20 : 18,

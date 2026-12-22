@@ -592,4 +592,3 @@ An event is not complete merely because a logging call exists. It must have:
 13. Instrument paywall actions and add Restore Purchases.
 14. Add RevenueCat webhook ingestion.
 15. Create data-quality checks and release-event QA checklist.
-

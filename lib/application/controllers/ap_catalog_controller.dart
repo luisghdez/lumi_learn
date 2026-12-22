@@ -30,10 +30,13 @@ class ApCatalogController extends GetxController {
     isStartingCourse.value = true;
     final courseController = Get.find<CourseController>();
     try {
-      final saved = courseController.courses.any((c) => c['id'] == subject.courseId) ||
-          await courseController.saveSharedCourse(subject.courseId, subject.title);
+      final saved =
+          courseController.courses.any((c) => c['id'] == subject.courseId) ||
+              await courseController.saveSharedCourse(
+                  subject.courseId, subject.title);
       if (!saved) throw StateError('Could not save course');
-      final loaded = await courseController.setSelectedCourseId(subject.courseId, subject.title);
+      final loaded = await courseController.setSelectedCourseId(
+          subject.courseId, subject.title);
       if (!loaded || courseController.lessons.isEmpty) {
         throw StateError('Could not load course');
       }
@@ -43,8 +46,20 @@ class ApCatalogController extends GetxController {
         duration: const Duration(milliseconds: 300),
       );
     } catch (_) {
-      Get.snackbar('Could not start course', 'Please check your connection and try again.',
-          backgroundColor: Colors.black87, colorText: Colors.white);
+      Get.dialog(
+        Builder(
+            builder: (context) => AlertDialog(
+                  title: const Text('Could not start course'),
+                  content:
+                      const Text('Please check your connection and try again.'),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('OK'),
+                    )
+                  ],
+                )),
+      );
     } finally {
       isStartingCourse.value = false;
     }

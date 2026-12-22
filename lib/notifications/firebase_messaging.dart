@@ -1,12 +1,14 @@
 import 'dart:convert';
 
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:lumi_learn_app/application/services/notif_service.dart';
 import 'package:lumi_learn_app/firebase_options.dart';
 import 'package:lumi_learn_app/notifications/local_notifications.dart';
+import 'package:lumi_learn_app/notifications/notification_token_coordinator.dart';
 import 'package:lumi_learn_app/notifications/push_notification_contract.dart';
 import 'package:lumi_learn_app/notifications/push_notification_navigation.dart';
 
@@ -20,6 +22,20 @@ class FirebaseMessagingService {
 
   LocalNotificationsService? _localNotificationsService;
   final NotifService _notifService = NotifService();
+  late final NotificationTokenCoordinator _tokens =
+      NotificationTokenCoordinator(
+        currentUid: () => FirebaseAuth.instance.currentUser?.uid,
+        idTokenFor: (uid) async {
+          final user = FirebaseAuth.instance.currentUser;
+          if (user?.uid != uid) return null;
+          return user?.getIdToken();
+        },
+        deviceToken: () => FirebaseMessaging.instance.getToken(),
+        link: _notifService.sendFcmTokenToServer,
+        unlink: _notifService.removeFcmTokenFromServer,
+        invalidateDeviceToken: () => FirebaseMessaging.instance.deleteToken(),
+        onError: (_) => debugPrint('Notification token operation failed'),
+      );
 
   Future<void> init({
     required LocalNotificationsService localNotificationsService,
@@ -34,8 +50,7 @@ class FirebaseMessagingService {
     FirebaseMessaging.onMessage.listen(_onForegroundMessage);
     FirebaseMessaging.onMessageOpenedApp.listen(_onMessageOpenedApp);
 
-    final initialMessage =
-        await FirebaseMessaging.instance.getInitialMessage();
+    final initialMessage = await FirebaseMessaging.instance.getInitialMessage();
     if (initialMessage != null) {
       PendingPushNavigation.queue(
         Map<String, dynamic>.from(initialMessage.data),
@@ -43,16 +58,19 @@ class FirebaseMessagingService {
     }
   }
 
-  Future<void> _handlePushNotificationsToken() async {
-    final token = await FirebaseMessaging.instance.getToken();
+  void _handlePushNotificationsToken() {
+    FirebaseMessaging.instance.onTokenRefresh.listen(_tokens.refreshed);
+  }
 
-    if (token != null) {
-      await _notifService.sendFcmTokenToServer(token);
-    }
+  void authStateChanged(String? uid) => _tokens.authChanged(uid);
 
-    FirebaseMessaging.instance.onTokenRefresh.listen((fcmToken) async {
-      await _notifService.sendFcmTokenToServer(fcmToken);
-    });
+  /// Call after the user's backend profile is confirmed.
+  Future<void> registerTokenForCurrentUser(String uid) =>
+      _tokens.profileReady(uid);
+
+  Future<void> unregisterTokenForCurrentUser() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    return uid == null ? Future.value() : _tokens.signingOut(uid);
   }
 
   Future<void> _requestPermission() async {
@@ -99,8 +117,9 @@ class FirebaseMessagingService {
 
   final type = message.data[PushDataKeys.type]?.toString() ?? '';
   final actorRaw = message.data[PushDataKeys.actorName]?.toString().trim();
-  final actor =
-      (actorRaw != null && actorRaw.isNotEmpty) ? actorRaw : 'Someone';
+  final actor = (actorRaw != null && actorRaw.isNotEmpty)
+      ? actorRaw
+      : 'Someone';
 
   switch (type) {
     case PushNotificationTypes.friendRequest:

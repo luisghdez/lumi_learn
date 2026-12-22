@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +8,7 @@ import 'package:get/get.dart';
 import 'package:lumi_learn_app/application/controllers/course_controller.dart';
 import 'package:lumi_learn_app/application/controllers/friends_controller.dart';
 import 'package:lumi_learn_app/application/services/deeplink.dart';
+import 'package:lumi_learn_app/notifications/firebase_messaging.dart';
 import 'package:lumi_learn_app/screens/auth/auth_gate.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:lumi_learn_app/application/services/api_service.dart';
@@ -47,31 +49,43 @@ class AuthController extends GetxController {
   RxBool isPremium = false.obs;
   RxString subscriptionPlanType = ''.obs; // 'monthly', 'yearly', or empty
 
+  final RxBool isProfileReady = false.obs;
+  int _authEpoch = 0;
+
   @override
   void onReady() {
     super.onReady();
     _auth.authStateChanges().listen((User? user) async {
+      final epoch = ++_authEpoch;
       isAuthInitialized.value = false;
+      if (firebaseUser.value?.uid != user?.uid) {
+        isProfileReady.value = false;
+        userDoc.clear();
+        hasCompletedOnboarding.value = false;
+      }
       firebaseUser.value = user;
-      await AnalyticsService.instance.identify(user?.uid);
-
+      FirebaseMessagingService.instance().authStateChanged(user?.uid);
       try {
+        await AnalyticsService.instance.identify(user?.uid);
+        if (_authEpoch != epoch || _auth.currentUser?.uid != user?.uid) return;
         if (user != null) {
-          // Link RevenueCat to Firebase user UID
           try {
             await Purchases.logIn(user.uid);
-            await updateProStatus();
+            if (_authEpoch == epoch && _auth.currentUser?.uid == user.uid) {
+              await updateProStatus();
+            }
           } catch (error, stack) {
-            await AnalyticsService.instance.failure('revenuecat_login_failed', 'revenuecat_login', error, stack);
+            await AnalyticsService.instance.failure(
+                'revenuecat_login_failed', 'revenuecat_login', error, stack);
           }
-
-          await fetchUserData();
+          if (_authEpoch == epoch && _auth.currentUser?.uid == user.uid) {
+            await fetchUserData();
+          }
         } else {
-          // Clear out userDoc when logged out
-          userDoc.value = {};
+          userDoc.clear();
         }
       } finally {
-        isAuthInitialized.value = true;
+        if (_authEpoch == epoch) isAuthInitialized.value = true;
       }
     });
   }
@@ -111,16 +125,28 @@ class AuthController extends GetxController {
 
   Future<void> fetchUserData() async {
     try {
-      final token = await getIdToken();
-      if (token == null) {
-        return;
-      }
-
-      final userId = firebaseUser.value!.uid;
-      final response =
-          await ApiService.getUserData(token: token, userId: userId);
+      final user = _auth.currentUser;
+      if (user == null) return;
+      final userId = user.uid;
+      final epoch = _authEpoch;
+      final token = await user.getIdToken();
+      if (token == null ||
+          _auth.currentUser?.uid != userId ||
+          _authEpoch != epoch) return;
+      final response = await ApiService.getUserData(
+        token: token,
+        userId: userId,
+      );
+      if (response.statusCode != 200 ||
+          _auth.currentUser?.uid != userId ||
+          _authEpoch != epoch) return;
       final data = jsonDecode(response.body);
       final userData = data['user'] as Map<String, dynamic>? ?? {};
+      if (userData.isEmpty) return;
+      // Registration after a confirmed profile, not merely Firebase sign-in.
+      unawaited(
+        FirebaseMessagingService.instance().registerTokenForCurrentUser(userId),
+      );
       final hasOnboardingField = userData.containsKey('hasCompletedOnboarding');
       if (!hasOnboardingField) {
         userData['hasCompletedOnboarding'] = true;
@@ -137,10 +163,12 @@ class AuthController extends GetxController {
       hasCompletedOnboarding.value = hasOnboardingField
           ? userData['hasCompletedOnboarding'] == true
           : true;
+      isProfileReady.value = true;
       final serverTimezone = userData['timezone'] ?? '';
 
       // Get the current device timezone
       final currentTimezone = await getIanaTimezoneId();
+      if (_auth.currentUser?.uid != userId || _authEpoch != epoch) return;
 
       // If timezone is empty or different from current timezone, update it
       if (serverTimezone.isEmpty || serverTimezone != currentTimezone) {
@@ -163,7 +191,10 @@ class AuthController extends GetxController {
       AnalyticsService.instance.log('auth_succeeded', {'method': 'password'});
       _navigateToAuthGate();
     } catch (e) {
-      AnalyticsService.instance.log('auth_failed', {'method': 'password', 'error_code': e is FirebaseAuthException ? e.code : 'unexpected'});
+      AnalyticsService.instance.log('auth_failed', {
+        'method': 'password',
+        'error_code': e is FirebaseAuthException ? e.code : 'unexpected'
+      });
       authFormError.value = _authFailureMessage(e);
     }
   }
@@ -195,15 +226,16 @@ class AuthController extends GetxController {
         idToken: googleAuth.idToken,
       );
       // Sign in with Firebase using the credential
-      UserCredential userCredential =
-          await _auth.signInWithCredential(credential);
+      UserCredential userCredential = await _auth.signInWithCredential(
+        credential,
+      );
 
       // If sign-in is successful, check Firestore doc
       if (userCredential.user != null) {
         final User user = userCredential.user!;
 
-        final token = await getIdToken();
-        if (token == null) {
+        final token = await user.getIdToken();
+        if (token == null || _auth.currentUser?.uid != user.uid) {
           authFormError.value =
               'Couldn\'t complete Google sign-in. Please try again.';
           return;
@@ -219,12 +251,16 @@ class AuthController extends GetxController {
           profilePicture: "default",
           timezone: timezone,
         );
+        if (_auth.currentUser?.uid == user.uid) await fetchUserData();
       }
 
       AnalyticsService.instance.log('auth_succeeded', {'method': 'google'});
       _navigateToAuthGate();
     } catch (e) {
-      AnalyticsService.instance.log('auth_failed', {'method': 'google', 'error_code': e is FirebaseAuthException ? e.code : 'unexpected'});
+      AnalyticsService.instance.log('auth_failed', {
+        'method': 'google',
+        'error_code': e is FirebaseAuthException ? e.code : 'unexpected'
+      });
       authFormError.value = _authFailureMessage(e);
     } finally {
       isLoading.value = false;
@@ -239,7 +275,8 @@ class AuthController extends GetxController {
     try {
       // Check if Apple Sign In is available on the current device.
       if (!await SignInWithApple.isAvailable()) {
-        AnalyticsService.instance.log('auth_failed', {'method': 'apple', 'error_code': 'unavailable'});
+        AnalyticsService.instance.log(
+            'auth_failed', {'method': 'apple', 'error_code': 'unavailable'});
         authFormError.value =
             'Sign in with Apple isn\'t available on this device.';
         isLoading.value = false;
@@ -270,8 +307,9 @@ class AuthController extends GetxController {
       );
 
       // Sign in to Firebase with the Apple credential.
-      UserCredential userCredential =
-          await _auth.signInWithCredential(oauthCredential);
+      UserCredential userCredential = await _auth.signInWithCredential(
+        oauthCredential,
+      );
 
       if (userCredential.user != null) {
         final User user = userCredential.user!;
@@ -283,8 +321,8 @@ class AuthController extends GetxController {
         }
 
         // Retrieve the ID token.
-        final token = await getIdToken();
-        if (token == null) {
+        final token = await user.getIdToken();
+        if (token == null || _auth.currentUser?.uid != user.uid) {
           authFormError.value =
               'Couldn\'t complete Apple sign-in. Please try again.';
           return;
@@ -303,12 +341,16 @@ class AuthController extends GetxController {
           profilePicture: "default",
           timezone: timezone,
         );
+        if (_auth.currentUser?.uid == user.uid) await fetchUserData();
       }
 
       AnalyticsService.instance.log('auth_succeeded', {'method': 'apple'});
       _navigateToAuthGate();
     } catch (e) {
-      AnalyticsService.instance.log('auth_failed', {'method': 'apple', 'error_code': e is FirebaseAuthException ? e.code : 'unexpected'});
+      AnalyticsService.instance.log('auth_failed', {
+        'method': 'apple',
+        'error_code': e is FirebaseAuthException ? e.code : 'unexpected'
+      });
       authFormError.value = _authFailureMessage(e);
     } finally {
       isLoading.value = false;
@@ -317,6 +359,8 @@ class AuthController extends GetxController {
 
   // Logout Method
   Future<void> signOut() async {
+    // Must run while still authenticated.
+    await FirebaseMessagingService.instance().unregisterTokenForCurrentUser();
     await _auth.signOut();
     await Purchases.logOut();
 
@@ -334,14 +378,13 @@ class AuthController extends GetxController {
   }
 
   Future<String?> getIdToken() async {
-    final user = firebaseUser.value;
-    if (user == null) {
-      // User not logged in, or still being loaded
-      return null;
-    }
-
-    // Return the user's ID token (forceRefresh = false in this example)
-    return await user.getIdToken();
+    final user = _auth.currentUser;
+    if (user == null) return null;
+    final epoch = _authEpoch;
+    final token = await user.getIdToken();
+    return _auth.currentUser?.uid == user.uid && _authEpoch == epoch
+        ? token
+        : null;
   }
 
   Future<void> updateProfilePicture(int avatarId) async {
@@ -417,24 +460,36 @@ class AuthController extends GetxController {
     }
   }
 
-  Future<bool> completeOnboarding({List<String>? courseIds, String? displayName}) async {
+  Future<bool> completeOnboarding(
+      {List<String>? courseIds, String? displayName}) async {
+    final uid = _auth.currentUser?.uid;
+    final epoch = _authEpoch;
+    if (uid == null || (courseIds?.length ?? 0) > 20) return false;
     try {
       final token = await getIdToken();
-      if (token == null) return false;
+      if (token == null || _auth.currentUser?.uid != uid || _authEpoch != epoch)
+        return false;
       await ApiService.updateOnboardingStatus(token, true,
           courseIds: courseIds, displayName: displayName);
+      if (_auth.currentUser?.uid != uid || _authEpoch != epoch) return false;
       hasCompletedOnboarding.value = true;
-      userDoc.update('user', (value) => {
-        if (value is Map<String, dynamic>) ...value,
-        'hasCompletedOnboarding': true,
-        if (courseIds != null) 'onboardingCourseIds': courseIds,
-      }, ifAbsent: () => {'hasCompletedOnboarding': true});
+      if (displayName != null && displayName.trim().isNotEmpty)
+        name.value = displayName.trim();
+      userDoc.update(
+          'user',
+          (value) => {
+                if (value is Map<String, dynamic>) ...value,
+                'hasCompletedOnboarding': true,
+                if (courseIds != null) 'onboardingCourseIds': courseIds,
+              },
+          ifAbsent: () => {'hasCompletedOnboarding': true});
       await AnalyticsService.instance.log('onboarding_completed', {
         'course_count': courseIds?.length ?? 0,
       });
       return true;
     } catch (error, stack) {
-      await AnalyticsService.instance.failure('onboarding_save_failed', 'complete_onboarding', error, stack);
+      await AnalyticsService.instance.failure(
+          'onboarding_save_failed', 'complete_onboarding', error, stack);
       return false;
     }
   }
@@ -470,6 +525,7 @@ class AuthController extends GetxController {
 
     // If you want to reset loading / init flags:
     isAuthInitialized.value = false;
+    isProfileReady.value = false;
     isLoading.value = false;
     authFormError.value = '';
 

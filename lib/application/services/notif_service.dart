@@ -1,33 +1,46 @@
 import 'dart:convert';
-import 'package:http/http.dart' as http;
-import 'package:firebase_auth/firebase_auth.dart';
 
+import 'package:http/http.dart' as http;
 import 'package:lumi_learn_app/application/services/api_config.dart';
 
 class NotifService {
-  static String get _baseUrl => ApiConfig.origin;
+  NotifService({String? origin, http.Client Function()? clientFactory})
+    : _origin = origin ?? ApiConfig.origin,
+      _clientFactory = clientFactory ?? http.Client.new;
 
-  Future<void> sendFcmTokenToServer(String token) async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
+  final String _origin;
+  final http.Client Function() _clientFactory;
 
-    final idToken = await user.getIdToken();
-    final response = await http.patch(
-      Uri.parse('$_baseUrl/users/token'),
-      headers: {
-        "Authorization": "Bearer $idToken",
-        "Content-Type": "application/json",
-      },
-      body: jsonEncode({
-        "fcmToken": token,
-      }),
-    );
+  Future<bool> sendFcmTokenToServer(String idToken, String token) =>
+      _write(idToken, token, remove: false);
 
-    if (response.statusCode == 200) {
-      print("✅ FCM token sent to backend successfully");
-    } else {
-      print(
-          "❌ Failed to send FCM token to backend. Status: ${response.statusCode}");
+  Future<bool> removeFcmTokenFromServer(String idToken, String token) =>
+      _write(idToken, token, remove: true);
+
+  Future<bool> _write(
+    String idToken,
+    String token, {
+    required bool remove,
+  }) async {
+    final client = _clientFactory();
+    try {
+      final request =
+          http.Request(
+              remove ? 'DELETE' : 'PATCH',
+              Uri.parse('$_origin/users/token'),
+            )
+            ..headers.addAll({
+              'Authorization': 'Bearer $idToken',
+              'Content-Type': 'application/json',
+            })
+            ..body = jsonEncode({'fcmToken': token});
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 4));
+      await response.stream.drain<void>().timeout(const Duration(seconds: 4));
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } finally {
+      client.close();
     }
   }
 }

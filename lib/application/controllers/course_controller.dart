@@ -18,9 +18,9 @@ import 'package:lumi_learn_app/application/services/podcast_service.dart';
 import 'package:lumi_learn_app/application/services/analytics_service.dart';
 import 'package:uuid/uuid.dart';
 
-
 class CourseController extends GetxController {
-  CourseController({ApiService? apiService}) : _apiService = apiService ?? ApiService();
+  CourseController({ApiService? apiService})
+      : _apiService = apiService ?? ApiService();
   final ApiService _apiService;
   final AuthController authController = Get.find();
   RxBool isInitialized = false.obs;
@@ -55,7 +55,10 @@ class CourseController extends GetxController {
   final AudioPlayer _audioPlayer = AudioPlayer();
   int totalXP = 15; // 50 default
   String lessonAttemptId = const Uuid().v4();
-  DateTime lessonStartedAt = DateTime.now();
+  Stopwatch _lessonClock = Stopwatch()..start();
+  int? _frozenXp;
+  int? _frozenDurationMs;
+  String? _reportedCompletionAttempt;
   bool _completingLesson = false;
 
   // Add a reactive search string.
@@ -80,11 +83,18 @@ class CourseController extends GetxController {
 
   void setActiveLessonIndex(int lessonIndex) {
     _completingLesson = false;
+    isLoading.value = false;
     activeLessonIndex.value = lessonIndex;
     activeQuestionIndex.value = 0;
     lessonAttemptId = const Uuid().v4();
-    lessonStartedAt = DateTime.now();
-    final lessonId = lessonIndex < lessons.length ? lessons[lessonIndex]['id']?.toString() : null;
+    totalXP = 15;
+    _lessonClock = Stopwatch()..start();
+    _frozenXp = null;
+    _frozenDurationMs = null;
+    _reportedCompletionAttempt = null;
+    final lessonId = lessonIndex < lessons.length
+        ? lessons[lessonIndex]['id']?.toString()
+        : null;
     unawaited(AnalyticsService.instance.log('lesson_started', {
       'course_id': selectedCourseId.value,
       'lesson_id': lessonId,
@@ -107,7 +117,7 @@ class CourseController extends GetxController {
           .take(5)
           .toList();
 
-      if (quickQuestions.length < 3) {
+      if (quickQuestions.length < 5) {
         final alreadyIncluded = quickQuestions.toSet();
         quickQuestions.addAll(
           allQuestions
@@ -164,14 +174,31 @@ class CourseController extends GetxController {
     } else {
       _completingLesson = true;
       // Last question → complete lesson
+      final attempt = lessonAttemptId;
+      final courseId = selectedCourseId.value;
+      final uid = authController.firebaseUser.value?.uid;
       final completion = await completeCurrentLesson();
+      if (lessonAttemptId != attempt ||
+          selectedCourseId.value != courseId ||
+          authController.firebaseUser.value?.uid != uid) return;
       if (completion == null) {
         _completingLesson = false;
-        Get.dialog(AlertDialog(
-          title: const Text('Progress not saved'),
-          content: const Text('Your lesson is finished, but we could not save it yet. Please retry.'),
-          actions: [TextButton(onPressed: () { Get.back(); nextQuestion(); }, child: const Text('Retry'))],
-        ), barrierDismissible: false);
+        Get.dialog(
+            Builder(
+                builder: (dialogContext) => AlertDialog(
+                      title: const Text('Progress not saved'),
+                      content: const Text(
+                          'Your lesson is finished, but we could not save it yet. Please retry.'),
+                      actions: [
+                        TextButton(
+                            onPressed: () {
+                              Navigator.of(dialogContext).pop();
+                              nextQuestion();
+                            },
+                            child: const Text('Retry'))
+                      ],
+                    )),
+            barrierDismissible: false);
         return;
       }
       final streakInfo = completion['streakInfo'];
@@ -453,13 +480,15 @@ class CourseController extends GetxController {
     final List<Question> matchQuestions = [];
 
     for (int i = 0; i < flashcards.length; i += chunkSize) {
-      List<Flashcard> chunk =
-          List<Flashcard>.from(flashcards.sublist(i, min(i + chunkSize, flashcards.length)));
+      List<Flashcard> chunk = List<Flashcard>.from(
+          flashcards.sublist(i, min(i + chunkSize, flashcards.length)));
 
       // Pad short final chunks so the match game always has at least minChunkSize pairs.
       if (chunk.length < minChunkSize && flashcards.length >= minChunkSize) {
         final chunkTerms = chunk.map((c) => c.term).toSet();
-        final candidates = flashcards.where((c) => !chunkTerms.contains(c.term)).toList()
+        final candidates = flashcards
+            .where((c) => !chunkTerms.contains(c.term))
+            .toList()
           ..shuffle(Random());
         for (final card in candidates) {
           if (chunk.length >= minChunkSize) break;
@@ -496,7 +525,8 @@ class CourseController extends GetxController {
         return {}; // Return empty map to indicate no course was created
       }
       unawaited(AnalyticsService.instance.log('course_generation_submitted', {
-        'input_count': files.length, 'has_plain_input': content.trim().isNotEmpty,
+        'input_count': files.length,
+        'has_plain_input': content.trim().isNotEmpty,
       }));
 
       final token = await authController.getIdToken();
@@ -523,11 +553,14 @@ class CourseController extends GetxController {
         final lessonCount = responseData['lessonCount'];
         final hasEmbeddings = responseData['hasEmbeddings'] ?? true;
         final courseTitle = responseData['title'] ?? 'New Course';
-        final courseDescription =responseData['description'] ?? 'Course description';
+        final courseDescription =
+            responseData['description'] ?? 'Course description';
         final courseSubject = responseData['subject'] ?? '';
-        unawaited(AnalyticsService.instance.log('course_generation_completed_client', {
+        unawaited(AnalyticsService.instance
+            .log('course_generation_completed_client', {
           'course_id': courseId,
-          'duration_ms': DateTime.now().difference(generationStartedAt).inMilliseconds,
+          'duration_ms':
+              DateTime.now().difference(generationStartedAt).inMilliseconds,
           'lesson_count': lessonCount,
         }));
 
@@ -535,13 +568,15 @@ class CourseController extends GetxController {
         unawaited(() async {
           try {
             await PodcastService().createPodcast(
-              token: token, courseId: courseId, title: courseTitle,
+              token: token,
+              courseId: courseId,
+              title: courseTitle,
             );
           } catch (error, stack) {
-            await AnalyticsService.instance.failure('podcast_generation_failed', 'create_podcast', error, stack);
+            await AnalyticsService.instance.failure(
+                'podcast_generation_failed', 'create_podcast', error, stack);
           }
         }());
-
 
         final newCourse = {
           'id': courseId,
@@ -565,9 +600,11 @@ class CourseController extends GetxController {
           'hasEmbeddings': hasEmbeddings
         };
       } else {
-        unawaited(AnalyticsService.instance.log('course_generation_failed_client', {
+        unawaited(
+            AnalyticsService.instance.log('course_generation_failed_client', {
           'http_status': response.statusCode,
-          'duration_ms': DateTime.now().difference(generationStartedAt).inMilliseconds,
+          'duration_ms':
+              DateTime.now().difference(generationStartedAt).inMilliseconds,
         }));
         Get.snackbar(
           "Error",
@@ -931,29 +968,31 @@ class CourseController extends GetxController {
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
         lessons.value = List<Map<String, dynamic>>.from(data['lessons']);
-        flashcards.value =List<Map<String, dynamic>>.from(data['mergedFlashcards']);
+        flashcards.value =
+            List<Map<String, dynamic>>.from(data['mergedFlashcards']);
         selectedCourseSummary.value = data['summary'];
 
-      try {
-        final podcastService = PodcastService();
-        final exists = await podcastService.podcastExists(
-          token: token,
-          courseId: courseId,
-        );
-
-        if (exists) {
-          final metadata = await podcastService.getPodcastMetadata(
+        try {
+          final podcastService = PodcastService();
+          final exists = await podcastService.podcastExists(
             token: token,
             courseId: courseId,
           );
-          print("🎧 Podcast metadata loaded for $courseId: ${metadata!.title}");
-        } else {
-          print("ℹ️ No podcast yet for this course. You can generate it later.");
-        }
-      } catch (e) {
-        print("⚠️ Could not load podcast metadata: $e");
-      }
 
+          if (exists) {
+            final metadata = await podcastService.getPodcastMetadata(
+              token: token,
+              courseId: courseId,
+            );
+            print(
+                "🎧 Podcast metadata loaded for $courseId: ${metadata!.title}");
+          } else {
+            print(
+                "ℹ️ No podcast yet for this course. You can generate it later.");
+          }
+        } catch (e) {
+          print("⚠️ Could not load podcast metadata: $e");
+        }
       } else {
         print(
             'Error fetching lessons: ${response.statusCode} - ${response.body}');
@@ -1001,69 +1040,67 @@ class CourseController extends GetxController {
   }
 
   Future<Map<String, dynamic>?> completeCurrentLesson() async {
+    final index = activeLessonIndex.value;
+    if (index < 0 || index >= lessons.length) return null;
+    final lessonId = lessons[index]['id']?.toString();
+    final courseId = selectedCourseId.value;
+    final attempt = lessonAttemptId;
+    final uid = authController.firebaseUser.value?.uid;
+    if (lessonId == null || courseId.isEmpty) return null;
+    bool current() =>
+        lessonAttemptId == attempt &&
+        selectedCourseId.value == courseId &&
+        activeLessonIndex.value == index &&
+        index < lessons.length &&
+        lessons[index]['id']?.toString() == lessonId &&
+        authController.firebaseUser.value?.uid == uid;
+    // A retry sends the exact same data even if time passes or the last answer
+    // is tapped again. The server decides the actual XP award.
+    final xp = _frozenXp ??= totalXP.clamp(0, 1000).toInt();
+    final duration = _frozenDurationMs ??=
+        _lessonClock.elapsedMilliseconds.clamp(0, 86400000).toInt();
+    isLoading.value = true;
     try {
-      final lessonId = lessons[activeLessonIndex.value]['id'];
-      isLoading.value = true;
-
       final token = await authController.getIdToken();
-      if (token == null) {
-        print('No user token found.');
-        isLoading.value = false;
-        return null;
-      }
-
+      if (token == null || !current()) return null;
       final response = await _apiService.completeLesson(
         token: token,
-        courseId: selectedCourseId.value,
+        courseId: courseId,
         lessonId: lessonId,
-        xp: totalXP,
-        lessonAttemptId: lessonAttemptId,
-        durationMs: DateTime.now().difference(lessonStartedAt).inMilliseconds,
+        xp: xp,
+        lessonAttemptId: attempt,
+        durationMs: duration,
       );
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        print('Lesson completed successfully: $responseData');
-
-        // Update local XP + mark lesson completed locally
-        authController.xpCount.value += (responseData['xpAwarded'] as num?)?.toInt() ?? 0;
-        lessons[activeLessonIndex.value]['completed'] = true;
-        unawaited(AnalyticsService.instance.log('lesson_completed_client', {
-          'course_id': selectedCourseId.value, 'lesson_id': lessonId,
-          'lesson_attempt_id': lessonAttemptId,
-        }));
-
-        // --- Streak handling ---
-        final streakInfo = responseData['streakInfo'];
-        if (streakInfo != null) {
-          final int newStreak = streakInfo['newStreak'];
-          final bool streakExtended = streakInfo['streakExtended'] == true;
-
-          authController.streakCount.value = newStreak;
-        }
-
-        return responseData;
+      if (!current()) return null;
+      if (response.statusCode != 200) return null;
+      final responseData = jsonDecode(response.body) as Map<String, dynamic>;
+      if (responseData['wasPreviouslyCompleted'] == true) {
+        // A lost response after commit returns zero XP on retry. Refresh actual
+        // totals rather than crediting XP twice or leaving stale local balance.
+        await authController.fetchUserData();
+        if (!current()) return null;
       } else {
-        print('Failed to complete lesson: ${response.statusCode}');
-        Get.snackbar(
-          "Error",
-          "Failed to complete lesson.",
-          backgroundColor: Colors.red,
-          colorText: Colors.white,
-        );
-        return null;
+        authController.xpCount.value +=
+            (responseData['xpAwarded'] as num?)?.toInt() ?? 0;
       }
-    } catch (e) {
-      print('Error completing lesson: $e');
-      Get.snackbar(
-        "Error",
-        "Something went wrong. Please try again.",
-        backgroundColor: Colors.red,
-        colorText: Colors.white,
-      );
+      lessons[index]['completed'] = true;
+      lessons.refresh();
+      if (_reportedCompletionAttempt != attempt) {
+        _reportedCompletionAttempt = attempt;
+        unawaited(AnalyticsService.instance.log('lesson_completed_client', {
+          'course_id': courseId,
+          'lesson_id': lessonId,
+          'lesson_attempt_id': attempt,
+        }));
+      }
+      final streak = responseData['streakInfo'];
+      if (streak != null)
+        authController.streakCount.value = streak['newStreak'] as int;
+      return responseData;
+    } catch (_) {
       return null;
     } finally {
-      isLoading.value = false;
+      if (current()) isLoading.value = false;
     }
   }
 
@@ -1083,7 +1120,7 @@ class CourseController extends GetxController {
       // Trigger the green glow:
       showGreenGlow.value = true;
       playCorrectAnswerSound();
-      totalXP += 6;
+      totalXP = (totalXP + 6).clamp(0, 1000).toInt();
 
       // Wait 300 milliseconds before moving on (adjust duration as needed)
       Future.delayed(const Duration(milliseconds: 300), () {

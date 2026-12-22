@@ -29,9 +29,9 @@ Do not infer payment or saved-course conversion from client success events; use 
 
 ## Required deployment configuration
 
-1. Enable Firebase Analytics and Crashlytics for the iOS/Android Firebase apps, including their native build integrations. Release a build and verify a test `session_started` and a nonfatal error in DebugView/Crashlytics. Do not use production PII in test events.
-2. Set `REVENUECAT_WEBHOOK_AUTH_HEADER` to a long random `Authorization` header value in the API deployment secret store. Set the exact same header in RevenueCat's webhook integration and direct it to `POST /webhooks/revenuecat`. The endpoint deliberately returns 503 until a secret is configured. Configure production and sandbox delivery as desired; sandbox receipts are stored but do not change `isPremium`.
-3. Ensure RevenueCat's app user ID is the Firebase UID. The Flutter auth controller calls `Purchases.logIn(uid)`. Confirm the configured entitlement ID is exactly `Pro` before turning on webhook synchronization.
+1. Enable Firebase Analytics and Crashlytics for the iOS/Android Firebase apps, including their native build integrations. Release a build and verify a test `session_started` and a nonfatal error in DebugView/Crashlytics. Use a separate staging Firebase app, FCM and API override (`LUMI_API_BASE_URL`); disabling cron alone does not isolate user actions. Do not use production PII in test events.
+2. Set `REVENUECAT_WEBHOOK_AUTH_HEADER` to a long random `Authorization` header value in the API deployment secret store. Set the exact same header in RevenueCat's webhook integration and direct it to `POST /webhooks/revenuecat`. The endpoint deliberately returns 503 until a secret is configured. The merged backend is receipt-only: both production and sandbox events are stored without changing `isPremium` or any subscription access.
+3. Ensure RevenueCat's app user ID is the Firebase UID. The Flutter auth controller calls `Purchases.logIn(uid)`. Subscription synchronization is not part of this release. Verify transfer/restore policy and authoritative RevenueCat subscriber state in a separate backend change before enabling any entitlement writer.
 4. Enable Firebase Analytics → BigQuery export and a Firestore-to-BigQuery pipeline for `analyticsEvents` (or an equivalent ETL). Limit raw event access to analytics operators; dashboards should use aggregated views. Set retention and deletion policies before broad rollout.
 5. Create dashboards for activation (auth → onboarding → course saved → first lesson), generation latency/failure by stage, question abandonment, paywall conversion, and API/Crashlytics errors. Use server events as conversion denominators after a client action.
 
@@ -42,9 +42,9 @@ Do not infer payment or saved-course conversion from client success events; use 
 - Save the same shared course twice: one saved-course document, one `course_saved`, and one `savedCount` increment.
 - Complete a lesson twice or retry after a lost response: one XP award, one `lesson_completed`, and `wasPreviouslyCompleted: true` on retry. Confirm completion screen does not appear after a failed save.
 - Open and dismiss each paywall; select unavailable product; cancel a store purchase; complete a sandbox purchase. Confirm the corresponding client event without raw payment data.
-- Send the same signed RevenueCat webhook twice: second response has `duplicate: true` and no second entitlement update. An incorrect header returns 401. Sandbox receipts must not change `isPremium`.
+- Send the same signed RevenueCat webhook twice: second response has `duplicate: true` and one receipt. No entitlement updates are performed. An incorrect header returns 401. Neither sandbox nor production-shaped receipts may change `isPremium`.
 - Force an API 4xx/5xx and a client nonfatal error: verify request ID, route template, action, and error code without email, answers, file names, or free-text content.
 
-Automated checks cover compilation and the available Flutter suite plus RevenueCat header/entitlement mapping. Firestore transaction behavior, store purchase flows, dashboard ingestion, and native Crashlytics symbolication require a deployed test environment and credentials; do not mark them verified from local builds alone.
+Automated checks cover compilation and the available Flutter suite plus RevenueCat header/receipt parsing. Firestore transaction behavior, store purchase flows, dashboard ingestion, and native Crashlytics symbolication require a deployed test environment and credentials; do not mark them verified from local builds alone.
 
 RevenueCat webhook event fields and authentication behavior follow the [official webhook documentation](https://www.revenuecat.com/docs/integrations/webhooks) and [event schema](https://www.revenuecat.com/docs/integrations/webhooks/event-types-and-fields).
